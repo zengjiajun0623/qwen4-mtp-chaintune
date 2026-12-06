@@ -2,7 +2,22 @@
 
 Fine-tune the built-in MTP (multi-token prediction) draft layer of **Qwen4-35B-A3B** by self-distillation, so its *chained* drafts get accepted more often. Result on one RTX 3090 Ti with [Strata](https://github.com/Niko1221/Strata) and Unsloth's UD-Q4_K_XL: **+9-10 % decode speed**, output unchanged.
 
-Weights: **https://huggingface.co/zjj1993/Qwen4-35B-A3B-MTP-ChainTuned** (Strata runtime directory + GGUF).
+Weights: **https://huggingface.co/zjj1993/Qwen4-35B-A3B-MTP-ChainTuned** (Strata runtime directories + GGUFs).
+
+## Update 2026-12-06: v5 head + a Strata lookup fix
+
+Current single-3090-Ti numbers (alesha-pro/Strata fork 6328e2f + the lookup fix below, UD-Q4_K_XL, 256K context): **~270 tok/s** on short prompts, **~248 tok/s** on the 120 held-out prompts (half with thinking), **~480 tok/s** on file rewrites (up to 545 on code), prompt reading 3,600-3,750 tok/s.
+
+**v5** = v3 trained once more with quantization-aware training (`train.py --qat --runtime-gguf ... --draft-vocab ...`): the projections Strata rewrites as Q4_0 under `--mtp-q4 all` are fake-quantized (straight-through), the experts and the draft-vocab output head are Q4_0, and the token embedding / output head come from the main model the engine actually runs. Evaluated the way Strata runs it (Q4_0), expected acceptance at drafts 2 / 3 / 4:
+
+| | English | Chinese |
+|---|---|---|
+| v3 | 68.0 / 59.7 / 52.7 % | 61.8 / 54.2 / 48.0 % |
+| **v5** | **69.0 / 61.8 / 56.1 %** | **63.1 / 56.3 / 51.2 %** |
+
+On the 3090 Ti (same config, separate server starts): held-out 247.5-249.4 tok/s vs 244.3-245.8 for v3, short prompts 266-278 vs 260-270. Use v5 with `--mtp-q4 all`; v3 stays in the repo.
+
+**Lookup fix** (`patches/strata-209be8e6-lookup-probe.patch`, reported as [Niko1221/Strata#8501](https://github.com/Niko1221/Strata/issues/8501)): Strata's draft policy only updates its prompt-lookup statistics when it takes a lookup. Chat answers that quote a phrase of the prompt and move on can push a match-length bucket's rate below the point where the lookup is ever taken again, for the rest of the process; a later file rewrite then runs on the MTP alone. Across server runs, rewrite speed ranged 350-482 tok/s with the same config and head (we first misread this as "v5 is slower on edits"). The patch takes a long lookup proposal once after 16 declined ones in a row (`STRATA_LOOKUP_PROBE`, 0 = off). Deterministic replay of upstream's policy: stuck at 303 tok/s without it, back to 740 within 15 rounds with it. Live: rewrites 475-478, chat unchanged (the forced round fired 1-2 times per 129 requests). The patch is against upstream main; alesha's fork needs the same change in `choose()` (it also adds `--lookup-long-match` and per-size caps, which make the lock more frequent).
 
 ## Results
 
@@ -27,7 +42,7 @@ Things that did **not** help on this card: a step-1-only fine-tune; a bigger dra
 4. **Train** (`train/train.py`): soft cross-entropy against the target's top-20. `--chain` / `--steps K` trains K chained draft steps the way the engine runs them: step *j* at position *q* reads token *q* and the step-*(j-1)* residual at *q-1*, and attends to step-1 keys at positions ≤ *q-j+1*, its own chain, and itself. Loss weight `beta^(j-1)` (FastMTP). Experts, embedding and output head frozen (52M trainable).
 5. **Export** (`train/export.py`): writes the weights in place into a copy of the MTP GGUF (same tensor types and sizes). For Strata, build the runtime with Strata's `tools/qwen4_mtp_rt.py --experts q4_0` and add a `draft_vocab.bin` (`train/mkvocab.py` extends a base vocab with the tokens your corpus generates).
 
-Recipe used for v3: v2 = `--chain --epochs 3 --lr 5e-5 --accum 8`; v3 = `--steps 4 --beta 0.6 --epochs 1 --lr 3e-5`, initialised from v2's GGUF. Each run is under an hour on one RTX 3090.
+Recipe used for v3: v2 = `--chain --epochs 3 --lr 5e-5 --accum 8`; v3 = `--steps 4 --beta 0.6 --epochs 1 --lr 3e-5`, initialised from v2's GGUF. v5 = `--steps 4 --beta 0.6 --epochs 1 --lr 2e-5 --accum 8 --qat --runtime-gguf Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf --draft-vocab draft_vocab.bin`, initialised from v3's GGUF, exported into a copy of the stock MTP GGUF (only the trained tensors are written). Each run is under an hour on one RTX 3090.
 
 ```bash
 # build the dump tool inside llama.cpp (tested at 59b716523): copy tools/mtp-dump.cpp to examples/simple/,

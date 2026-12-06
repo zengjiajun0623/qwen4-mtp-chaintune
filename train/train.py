@@ -19,6 +19,9 @@ ap.add_argument("--steps", type=int, default=0, help="chained draft steps traine
 ap.add_argument("--beta", type=float, default=0.6, help="loss weight decay per chained step (FastMTP)")
 ap.add_argument("--eval-steps", type=int, default=4)
 ap.add_argument("--holdout", type=float, default=0.06); ap.add_argument("--gen-weight", type=float, default=1.0)
+ap.add_argument("--qat", action="store_true", help="train as Strata runs it: --mtp-q4 all projections fake-quantized to Q4_0, experts Q4_0")
+ap.add_argument("--runtime-gguf", default="", help="main model GGUF whose token_embd / output.weight the engine actually uses")
+ap.add_argument("--draft-vocab", default="", help="Strata draft_vocab.bin: softmax over these rows only, as the engine does")
 a = ap.parse_args()
 os.makedirs(a.outdir, exist_ok=True)
 log = open(os.path.join(a.outdir, "train.log"), "a")
@@ -54,13 +57,33 @@ def batch(i):
     hb = torch.from_numpy((h[:-1].astype(np.uint32) << 16).view(np.float32)).to(DEV)
     pos = torch.arange(1, n, device=DEV)
     ti = torch.from_numpy(tid[1:].astype(np.int64)).to(DEV)
+    if VMAP is not None:   # full-vocab ids -> draft-vocab rows; ids outside the draft vocab get no target mass
+        ti = VMAP[ti]
     tpp = torch.from_numpy(tp[1:].astype(np.float32)).to(DEV)
     w = torch.ones(n - 1, device=DEV)
     w[: max(0, m["n_prompt"] - 1)] = 1.0 / a.gen_weight  # positions >= n_prompt-1 predict generated tokens
+    if VMAP is not None:
+        tpp = torch.where(ti >= 0, tpp, torch.zeros_like(tpp)); ti = ti.clamp(min=0)
     return tok, hb, pos, ti, tpp, w, m
 
 W = load_gguf_tensors([a.init], [P + n for n in TRAINABLE] + ["token_embd.weight", "output.weight"])
+if a.runtime_gguf:
+    R = load_gguf_tensors([a.runtime_gguf], ["token_embd.weight", "output.weight"])
+    W["token_embd.weight"], W["output.weight"] = R["token_embd.weight"], R["output.weight"]; del R
+VMAP = None
+if a.draft_vocab:
+    v = torch.from_numpy(np.fromfile(a.draft_vocab, dtype=np.int32).astype(np.int64))
+    W["output.weight"] = W["output.weight"][v]
+    VMAP = torch.full((248320,), -1, dtype=torch.long); VMAP[v] = torch.arange(len(v)); VMAP = VMAP.to(DEV)
 model = MTP(W, torch.bfloat16).to(DEV); del W
+if a.qat:
+    from mtp_torch import q4_0_roundtrip
+    model.qat = True
+    with torch.no_grad():
+        for n in ("ffn_gate_exps_weight", "ffn_up_exps_weight", "ffn_down_exps_weight"):
+            model.p[n].copy_(q4_0_roundtrip(model.p[n]))
+        if a.draft_vocab: model.out.copy_(q4_0_roundtrip(model.out))
+say(f"qat={a.qat} runtime_gguf={bool(a.runtime_gguf)} draft_vocab={len(VMAP) if VMAP is not None else 0} head rows={model.out.shape[0]}")
 params = []
 for name, prm in model.p.items():
     train_it = a.experts or "_exps_" not in name
@@ -93,7 +116,7 @@ def chain_heads(tok, hb, pos, K):
 def _chunk_ce(h, ti_c, tpp_c, w_c):
     lg = model.logits(h).float()
     lq = lg.gather(1, ti_c) - torch.logsumexp(lg, -1)[:, None]
-    tt = tpp_c / tpp_c.sum(-1, keepdim=True)
+    tt = tpp_c / tpp_c.sum(-1, keepdim=True).clamp_min(1e-6)
     return (-(tt * lq).sum(-1) * w_c).sum()
 
 def chunked_loss(head, ti, tpp, w, chunk=512):
@@ -166,5 +189,5 @@ for it, i in enumerate(order):
             say(f"step {step}/{steps_total} loss {run_loss/run_n:.4f} lr {lr:.2e} {time.time()-t0:.0f}s"); run_loss = run_n = 0
         if step % 500 == 0 or step == steps_total:
             evaluate(f"step {step}")
-torch.save({n: p.detach().float().cpu() for n, p in model.p.items()}, os.path.join(a.outdir, "mtp_trained.pt"))
+torch.save({n: p.detach().float().cpu() for n, p in model.p.items() if p.requires_grad}, os.path.join(a.outdir, "mtp_trained.pt"))
 say("saved", os.path.join(a.outdir, "mtp_trained.pt"))

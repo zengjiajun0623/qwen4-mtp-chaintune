@@ -42,6 +42,25 @@ def load_gguf_tensors(paths, names):
     return out
 
 
+QAT_NAMES = {"nextn.eh_proj.weight", "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight",
+             "ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight"}  # what Strata --mtp-q4 all rewrites as Q4_0
+
+
+def q4_0_roundtrip(w):
+    """ggml quantize_row_q4_0_ref + dequantize, blocks of 32 along the last (input) dim."""
+    shp = w.shape
+    x = w.float().reshape(-1, 32)
+    idx = x.abs().argmax(1, keepdim=True)
+    d = (x.gather(1, idx) / -8.0).half().float()
+    inv = torch.where(d != 0, 1.0 / d, torch.zeros_like(d))
+    q = torch.clamp(torch.floor(x * inv + 8.5), 0, 15)
+    return ((q - 8) * d).reshape(shp).to(w.dtype)
+
+
+def fake_q4_0(w):  # straight-through estimator
+    return w + (q4_0_roundtrip(w.detach()) - w).detach()
+
+
 def rms(x, w=None):
     x = x * torch.rsqrt(x.float().pow(2).mean(-1, keepdim=True) + EPS).to(x.dtype)
     return x if w is None else x * w
@@ -56,8 +75,11 @@ class MTP(nn.Module):
         j = torch.arange(N_ROT // 2, dtype=torch.float64)
         self.register_buffer("inv_freq", (ROPE_BASE ** (-2 * j / N_ROT)).float(), persistent=False)
 
+    qat = False
+
     def w(self, n):
-        return self.p[n.replace(".", "_")]
+        t = self.p[n.replace(".", "_")]
+        return fake_q4_0(t) if self.qat and n in QAT_NAMES else t
 
     def hc_mix(self, res, pre, inject=True):  # res [T, HC, N_EMBD]
         T = res.shape[0]

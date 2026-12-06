@@ -1,0 +1,40 @@
+--- a/engine/include/strata/spec/draft_policy.hpp
++++ b/engine/include/strata/spec/draft_policy.hpp
+@@ -339,6 +339,7 @@
+     int explore_size(int lookup_k, int pad_cap) const;                  // the size a learning stretch measures next, 0 = none (choose() counts it)
+     int explore_next(int reach, int skip) const;                        // the smallest size 2..reach (not `skip`) that still needs rounds; counts it; 0 = none
+     bool explore_ok() const;                                            // a forced round counts now (fresh phase, or no state effect)
++    mutable int declined_ = 0;                             // long lookup proposals declined in a row (choose; STRATA_LOOKUP_PROBE)
+     mutable int forced_total_ = 0;                         // windows taken for their size's sake, this stretch
+     mutable std::array<int, kMaxT + 1> forced_{};          // ... by size
+     CostLearner learner_;
+--- a/engine/src/spec/draft_policy.cpp
++++ b/engine/src/spec/draft_policy.cpp
+@@ -601,6 +601,7 @@
+     const int t_full = fit(std::min(lookup_k, max_t_ - 1) + 1);
+     if (best_t > 0 && best > base * (1.0 + margin_)) {
+         p.lookup = true;
++        declined_ = 0;
+         p.t = best_t;
+         // a wider size whose cost has gone stale is re-measured, so one slow stretch cannot price it out for good
+         if (best_t < t_full && q >= 0.85 && stale(t_full)) p.t = t_full;
+@@ -611,6 +612,19 @@
+     if (!fixed_ && t_full > p.t && t_full > 1 && (cost_n_[bk_][t_full] - delayed_n_[bk_][t_full] + tried_[bk_][t_full] < kProbes || stale(t_full)) && q >= 0.85) {
+         p.lookup = true;
+         p.t = t_full;
++        return p;
++    }
++    // The lookup statistics (the match bucket's rate, the round costs of wide sizes) change only when a lookup is taken. A
++    // stretch of lookups that miss (chat quoting a phrase of the prompt and moving on) can leave a bucket's rate low enough
++    // that no lookup of that bucket is taken again in the process, and a later copy-heavy request (a file rewrite) runs on
++    // the MTP alone. A long proposal on a long match declined STRATA_LOOKUP_PROBE times in a row (default 16) is therefore taken once at its
++    // full size: it re-measures whichever value priced it out, at the cost of one round per that many long proposals.
++    // STRATA_LOOKUP_PROBE=N sets the count (0 = off).
++    static const int probe_after = [] { const char* e = std::getenv("STRATA_LOOKUP_PROBE"); return e != nullptr && e[0] != '\0' ? std::atoi(e) : 16; }();
++    if (probe_after > 0 && !fixed_ && match >= 12 && lookup_k >= 7 && t_full > p.t && ++declined_ >= probe_after) {
++        declined_ = 0;
++        p.lookup = true;
++        p.t = t_full;
+     }
+     return p;
+ }
