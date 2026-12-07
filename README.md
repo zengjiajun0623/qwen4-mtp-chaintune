@@ -34,6 +34,10 @@ The whole gain comes from training the **chained** steps. The stock head is fine
 
 Things that did **not** help on this card: a step-1-only fine-tune; a bigger draft vocabulary; `--spec 5/6` (slower than 4); the RadixArk DFlash2 drafter (Strata PR #7927 build: 223-230 tok/s vs 237-239 for v3, ahead only on English reasoning).
 
+## On Apple Silicon (oMLX)
+
+The v3 head also speeds up [oMLX](https://github.com/jundot/omlx) with [mlx-community/Qwen4-35B-A3B-oQ4e-mtp](https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ4e-mtp): on a Mac Studio M5 Ultra (oMLX 0.8.5, sampled, one request at a time) chat 244 → 259 tok/s (+6 %), agent contexts with tools 231 → 261 tok/s (+13 %), MTP acceptance 70.5 → 73.9 %, tokens per verify 2.16 → 2.51. Ready-made shards: **https://huggingface.co/zjj1993/Qwen4-35B-A3B-oQ4e-mtp-ChainTuned**. To convert your own head: `tools/gguf_mtp_to_omlx.py` (MLX stores RMSNorm weights as `w - 1`; the script handles it). On oMLX's 8-bit projections v3 beats the quantization-aware v5.
+
 ## How it works
 
 1. **Generate** (`train/gen.py`): Qwen4 answers ~3K English / Chinese / code prompts through `llama-server`; exact token ids are kept.
